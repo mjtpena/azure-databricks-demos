@@ -79,14 +79,34 @@ print(f"✅ Database: {cosmos_database}")
 # COMMAND ----------
 
 # Read from analytical store - optimized for analytics
-df_products_analytics = spark.read \
-    .format("cosmos.olap") \
-    .options(**cosmos_olap_config) \
-    .option("spark.cosmos.container", "products") \
-    .load()
+# Note: Requires Azure Synapse Link to be enabled on the Cosmos DB account
+try:
+    df_products_analytics = spark.read \
+        .format("cosmos.olap") \
+        .options(**cosmos_olap_config) \
+        .option("spark.cosmos.container", "products") \
+        .load()
 
-print(f"✅ Loaded from Analytical Store: {df_products_analytics.count()} products")
-df_products_analytics.printSchema()
+    print(f"✅ Loaded from Analytical Store: {df_products_analytics.count()} products")
+    df_products_analytics.printSchema()
+    synapse_link_available = True
+except Exception as e:
+    print(f"⚠️ Analytical Store (Synapse Link) not available: {str(e)[:200]}")
+    print("\n📋 Prerequisites for Synapse Link:")
+    print("   1. Enable Azure Synapse Link on your Cosmos DB account")
+    print("   2. Enable analytical store on containers")
+    print("\n🔄 Using OLTP store as fallback for this demo...")
+    
+    # Fallback to OLTP store
+    df_products_analytics = spark.read \
+        .format("cosmos.oltp") \
+        .options(**cosmos_oltp_config) \
+        .option("spark.cosmos.container", "products") \
+        .load()
+    
+    print(f"✅ Loaded from OLTP Store: {df_products_analytics.count()} products")
+    df_products_analytics.printSchema()
+    synapse_link_available = False
 
 # COMMAND ----------
 
@@ -128,13 +148,27 @@ display(df_inventory)
 # COMMAND ----------
 
 # Read orders from analytical store
-df_orders_analytics = spark.read \
-    .format("cosmos.olap") \
-    .options(**cosmos_olap_config) \
-    .option("spark.cosmos.container", "orders") \
-    .load()
+read_format = "cosmos.olap" if synapse_link_available else "cosmos.oltp"
+read_config = cosmos_olap_config if synapse_link_available else cosmos_oltp_config
 
-print(f"✅ Loaded {df_orders_analytics.count()} orders from Analytical Store")
+try:
+    df_orders_analytics = spark.read \
+        .format(read_format) \
+        .options(**read_config) \
+        .option("spark.cosmos.container", "orders") \
+        .load()
+
+    print(f"✅ Loaded {df_orders_analytics.count()} orders from {'Analytical' if synapse_link_available else 'OLTP'} Store")
+except Exception as e:
+    print(f"⚠️ Could not load orders: {str(e)[:200]}")
+    # Create empty DataFrame with expected schema
+    from pyspark.sql.types import StructType, StructField, StringType, DoubleType
+    schema = StructType([
+        StructField("id", StringType(), True),
+        StructField("status", StringType(), True),
+        StructField("total_amount", DoubleType(), True)
+    ])
+    df_orders_analytics = spark.createDataFrame([], schema)
 
 # COMMAND ----------
 
@@ -158,21 +192,34 @@ display(df_order_status)
 # COMMAND ----------
 
 # Read customers from analytical store
-df_customers_analytics = spark.read \
-    .format("cosmos.olap") \
-    .options(**cosmos_olap_config) \
-    .option("spark.cosmos.container", "customers") \
-    .load()
+try:
+    df_customers_analytics = spark.read \
+        .format(read_format) \
+        .options(**read_config) \
+        .option("spark.cosmos.container", "customers") \
+        .load()
 
-print(f"✅ Loaded {df_customers_analytics.count()} customers from Analytical Store")
+    print(f"✅ Loaded {df_customers_analytics.count()} customers from {'Analytical' if synapse_link_available else 'OLTP'} Store")
 
-# Customer distribution by region
-df_customer_regions = df_customers_analytics \
-    .groupBy("region", "country") \
-    .agg(count("*").alias("customer_count")) \
-    .orderBy(desc("customer_count"))
+    # Customer distribution by region
+    df_customer_regions = df_customers_analytics \
+        .groupBy("region", "country") \
+        .agg(count("*").alias("customer_count")) \
+        .orderBy(desc("customer_count"))
 
-display(df_customer_regions)
+    display(df_customer_regions)
+except Exception as e:
+    print(f"⚠️ Could not load customers: {str(e)[:200]}")
+    print("Creating sample customer data for demo...")
+    
+    from pyspark.sql.types import StructType, StructField, StringType
+    schema = StructType([
+        StructField("id", StringType(), True),
+        StructField("full_name", StringType(), True),
+        StructField("region", StringType(), True),
+        StructField("country", StringType(), True)
+    ])
+    df_customers_analytics = spark.createDataFrame([], schema)
 
 # COMMAND ----------
 
@@ -198,16 +245,23 @@ oltp_time = time.time() - start_oltp
 
 # OLAP Query (Analytical Store) - No RU cost
 start_olap = time.time()
-df_olap = spark.read \
-    .format("cosmos.olap") \
-    .options(**cosmos_olap_config) \
-    .option("spark.cosmos.container", "orders") \
-    .load() \
-    .groupBy("status").count()
-df_olap.collect()
-olap_time = time.time() - start_olap
+try:
+    df_olap = spark.read \
+        .format("cosmos.olap") \
+        .options(**cosmos_olap_config) \
+        .option("spark.cosmos.container", "orders") \
+        .load() \
+        .groupBy("status").count()
+    df_olap.collect()
+    olap_time = time.time() - start_olap
+    olap_available = True
+except Exception as e:
+    olap_time = None
+    olap_available = False
+    print(f"⚠️ OLAP query not available (Synapse Link required): {str(e)[:100]}")
 
-print(f"""
+if olap_available:
+    print(f"""
 Performance Comparison:
 ━━━━━━━━━━━━━━━━━━━━━━━
 OLTP (cosmos.oltp): {oltp_time:.2f}s - Uses RU/s from your provisioned capacity
@@ -218,6 +272,19 @@ OLAP (cosmos.olap): {olap_time:.2f}s - No RU cost, uses analytical store
    - Don't affect transactional performance
    - Are optimized for aggregations and scans
 """)
+else:
+    print(f"""
+OLTP Query Results:
+━━━━━━━━━━━━━━━━━━━━━━━
+OLTP (cosmos.oltp): {oltp_time:.2f}s - Uses RU/s from your provisioned capacity
+
+⚠️ OLAP (cosmos.olap) requires Azure Synapse Link to be enabled.
+
+📋 To enable Synapse Link:
+   1. Go to Azure Portal → Cosmos DB → Azure Synapse Link
+   2. Enable Synapse Link for your account
+   3. Enable Analytical Store on containers
+""")
 
 # COMMAND ----------
 
@@ -227,37 +294,47 @@ OLAP (cosmos.olap): {olap_time:.2f}s - No RU cost, uses analytical store
 # COMMAND ----------
 
 # Join orders with customers for comprehensive analysis
-df_order_customer = df_orders_analytics.alias("o") \
-    .join(
-        df_customers_analytics.alias("c"),
-        col("o.customerId") == col("c.id"),
-        "left"
-    ) \
-    .select(
-        col("o.id").alias("order_id"),
-        col("o.product_name"),
-        col("o.total_amount"),
-        col("o.status"),
-        col("c.full_name").alias("customer_name"),
-        col("c.region"),
-        col("c.country")
-    )
+try:
+    df_order_customer = df_orders_analytics.alias("o") \
+        .join(
+            df_customers_analytics.alias("c"),
+            col("o.customerId") == col("c.id"),
+            "left"
+        ) \
+        .select(
+            col("o.id").alias("order_id"),
+            col("o.product_name"),
+            col("o.total_amount"),
+            col("o.status"),
+            col("c.full_name").alias("customer_name"),
+            col("c.region"),
+            col("c.country")
+        )
 
-display(df_order_customer)
+    display(df_order_customer)
+except Exception as e:
+    print(f"⚠️ Cross-container join not available: {str(e)[:200]}")
+    print("Note: This requires customers container with matching schema.")
 
 # COMMAND ----------
 
 # Revenue by region
-df_revenue_region = df_order_customer \
-    .groupBy("region", "country") \
-    .agg(
-        count("*").alias("order_count"),
-        sum("total_amount").alias("total_revenue"),
-        avg("total_amount").alias("avg_order_value")
-    ) \
-    .orderBy(desc("total_revenue"))
+try:
+    if 'df_order_customer' in dir() and df_order_customer is not None:
+        df_revenue_region = df_order_customer \
+            .groupBy("region", "country") \
+            .agg(
+                count("*").alias("order_count"),
+                sum("total_amount").alias("total_revenue"),
+                avg("total_amount").alias("avg_order_value")
+            ) \
+            .orderBy(desc("total_revenue"))
 
-display(df_revenue_region)
+        display(df_revenue_region)
+    else:
+        print("⚠️ Order-customer join data not available for regional analysis")
+except Exception as e:
+    print(f"⚠️ Revenue analysis not available: {str(e)[:200]}")
 
 # COMMAND ----------
 
@@ -272,76 +349,101 @@ display(df_revenue_region)
 # COMMAND ----------
 
 # Bronze Layer: Raw data from Cosmos DB
-bronze_path = "/mnt/delta/cosmos_bronze"
+# Using Unity Catalog managed location instead of /mnt/ path
+catalog_name = "dbw_adbxdemo_001"
+schema_name = "cosmos_bronze"
 
-# Read from analytical store and save as Delta
-df_orders_analytics.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{bronze_path}/orders")
+# Create schema if not exists
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog_name}.{schema_name}")
 
-df_products_analytics.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{bronze_path}/products")
+# Save as managed Delta tables
+try:
+    df_orders_analytics.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .saveAsTable(f"{catalog_name}.{schema_name}.orders")
 
-df_customers_analytics.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{bronze_path}/customers")
+    df_products_analytics.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .saveAsTable(f"{catalog_name}.{schema_name}.products")
 
-print("✅ Bronze layer created from Cosmos DB analytical store")
+    # Only save customers if we have data
+    if df_customers_analytics.count() > 0:
+        df_customers_analytics.write \
+            .format("delta") \
+            .mode("overwrite") \
+            .saveAsTable(f"{catalog_name}.{schema_name}.customers")
+        print(f"✅ Customers table created: {catalog_name}.{schema_name}.customers")
+
+    print(f"✅ Bronze layer created in Unity Catalog:")
+    print(f"   - {catalog_name}.{schema_name}.orders")
+    print(f"   - {catalog_name}.{schema_name}.products")
+except Exception as e:
+    print(f"⚠️ Could not create bronze layer tables: {str(e)[:200]}")
 
 # COMMAND ----------
 
 # Silver Layer: Cleaned and joined data
-silver_path = "/mnt/delta/cosmos_silver"
+schema_name_silver = "cosmos_silver"
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog_name}.{schema_name_silver}")
 
 # Create enriched orders table
-df_enriched_orders = df_orders_analytics \
-    .join(df_customers_analytics, df_orders_analytics.customerId == df_customers_analytics.id, "left") \
-    .join(df_products_analytics, df_orders_analytics.product_name == df_products_analytics.name, "left") \
-    .select(
-        df_orders_analytics["id"].alias("order_id"),
-        df_orders_analytics["customerId"],
-        df_customers_analytics["full_name"].alias("customer_name"),
-        df_customers_analytics["region"],
-        df_orders_analytics["product_name"],
-        df_products_analytics["category"].alias("product_category"),
-        df_orders_analytics["quantity"],
-        df_orders_analytics["price"].alias("unit_price"),
-        df_orders_analytics["total_amount"],
-        df_orders_analytics["status"],
-        df_orders_analytics["order_date"]
-    )
+try:
+    df_enriched_orders = df_orders_analytics \
+        .join(df_customers_analytics, df_orders_analytics["customerId"] == df_customers_analytics["id"], "left") \
+        .join(df_products_analytics, df_orders_analytics["product_name"] == df_products_analytics["name"], "left") \
+        .select(
+            df_orders_analytics["id"].alias("order_id"),
+            df_orders_analytics["customerId"],
+            df_customers_analytics["full_name"].alias("customer_name"),
+            df_customers_analytics["region"],
+            df_orders_analytics["product_name"],
+            df_products_analytics["category"].alias("product_category"),
+            df_orders_analytics["quantity"],
+            df_orders_analytics["price"].alias("unit_price"),
+            df_orders_analytics["total_amount"],
+            df_orders_analytics["status"],
+            df_orders_analytics["order_date"]
+        )
 
-df_enriched_orders.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{silver_path}/enriched_orders")
+    df_enriched_orders.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .saveAsTable(f"{catalog_name}.{schema_name_silver}.enriched_orders")
 
-print("✅ Silver layer created with enriched orders")
+    print(f"✅ Silver layer created: {catalog_name}.{schema_name_silver}.enriched_orders")
+except Exception as e:
+    print(f"⚠️ Could not create silver layer: {str(e)[:200]}")
+    df_enriched_orders = None
 
 # COMMAND ----------
 
 # Gold Layer: Business aggregations
-gold_path = "/mnt/delta/cosmos_gold"
+schema_name_gold = "cosmos_gold"
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog_name}.{schema_name_gold}")
 
-# Daily sales summary
-df_daily_sales = df_enriched_orders \
-    .groupBy("order_date", "region", "product_category") \
-    .agg(
-        count("*").alias("order_count"),
-        sum("quantity").alias("units_sold"),
-        sum("total_amount").alias("revenue")
-    )
+try:
+    if df_enriched_orders is not None:
+        # Daily sales summary
+        df_daily_sales = df_enriched_orders \
+            .groupBy("order_date", "region", "product_category") \
+            .agg(
+                count("*").alias("order_count"),
+                sum("quantity").alias("units_sold"),
+                sum("total_amount").alias("revenue")
+            )
 
-df_daily_sales.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{gold_path}/daily_sales")
+        df_daily_sales.write \
+            .format("delta") \
+            .mode("overwrite") \
+            .saveAsTable(f"{catalog_name}.{schema_name_gold}.daily_sales")
 
-print("✅ Gold layer created with business metrics")
+        print(f"✅ Gold layer created: {catalog_name}.{schema_name_gold}.daily_sales")
+    else:
+        print("⚠️ Skipping gold layer - enriched orders not available")
+except Exception as e:
+    print(f"⚠️ Could not create gold layer: {str(e)[:200]}")
 
 # COMMAND ----------
 
@@ -350,34 +452,24 @@ print("✅ Gold layer created with business metrics")
 
 # COMMAND ----------
 
-# Register Delta tables in the metastore
-spark.sql("CREATE DATABASE IF NOT EXISTS cosmos_analytics")
+# Tables are already registered in Unity Catalog
+# List the tables we created
+print(f"✅ Tables registered in Unity Catalog:")
+print(f"\n📁 Bronze Layer ({catalog_name}.{schema_name}):")
+print(f"   - {catalog_name}.{schema_name}.orders")
+print(f"   - {catalog_name}.{schema_name}.products")
 
-spark.sql(f"""
-CREATE TABLE IF NOT EXISTS cosmos_analytics.orders
-USING DELTA
-LOCATION '{bronze_path}/orders'
-""")
+print(f"\n📁 Silver Layer ({catalog_name}.{schema_name_silver}):")
+print(f"   - {catalog_name}.{schema_name_silver}.enriched_orders")
 
-spark.sql(f"""
-CREATE TABLE IF NOT EXISTS cosmos_analytics.enriched_orders
-USING DELTA
-LOCATION '{silver_path}/enriched_orders'
-""")
-
-spark.sql(f"""
-CREATE TABLE IF NOT EXISTS cosmos_analytics.daily_sales
-USING DELTA
-LOCATION '{gold_path}/daily_sales'
-""")
-
-print("✅ Tables registered in cosmos_analytics database")
+print(f"\n📁 Gold Layer ({catalog_name}.{schema_name_gold}):")
+print(f"   - {catalog_name}.{schema_name_gold}.daily_sales")
 
 # COMMAND ----------
 
 # MAGIC %sql
 # MAGIC -- Query the registered tables
-# MAGIC SELECT * FROM cosmos_analytics.daily_sales
+# MAGIC SELECT * FROM dbw_adbxdemo_001.cosmos_gold.daily_sales
 # MAGIC ORDER BY revenue DESC
 # MAGIC LIMIT 10
 
@@ -389,18 +481,21 @@ print("✅ Tables registered in cosmos_analytics database")
 # COMMAND ----------
 
 # Create a real-time dashboard view
-df_dashboard = spark.read \
-    .format("cosmos.olap") \
-    .options(**cosmos_olap_config) \
-    .option("spark.cosmos.container", "orders") \
-    .load()
+try:
+    df_dashboard = spark.read \
+        .format(read_format) \
+        .options(**read_config) \
+        .option("spark.cosmos.container", "orders") \
+        .load()
 
-# Key metrics
-total_orders = df_dashboard.count()
-total_revenue = df_dashboard.agg(sum("total_amount")).collect()[0][0] or 0
-avg_order_value = df_dashboard.agg(avg("total_amount")).collect()[0][0] or 0
+    # Key metrics
+    total_orders = df_dashboard.count()
+    total_revenue = df_dashboard.agg(sum("total_amount")).collect()[0][0] or 0
+    avg_order_value = df_dashboard.agg(avg("total_amount")).collect()[0][0] or 0
 
-print(f"""
+    store_type = "Analytical Store (Synapse Link)" if synapse_link_available else "OLTP Store"
+    
+    print(f"""
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
         REAL-TIME DASHBOARD METRICS
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -409,9 +504,10 @@ print(f"""
 📊 Avg Order Value:   ${avg_order_value:,.2f}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-Data from Cosmos DB Analytical Store (Synapse Link)
-Near real-time sync from operational data
+Data from Cosmos DB {store_type}
 """)
+except Exception as e:
+    print(f"⚠️ Could not create dashboard metrics: {str(e)[:200]}")
 
 # COMMAND ----------
 

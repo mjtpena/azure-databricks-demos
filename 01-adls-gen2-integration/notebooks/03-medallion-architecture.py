@@ -2,21 +2,14 @@
 # MAGIC %md
 # MAGIC # 03 - Medallion Architecture Implementation
 # MAGIC 
-# MAGIC This notebook implements the Bronze → Silver → Gold medallion architecture pattern.
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Architecture Overview
+# MAGIC This notebook implements the Bronze → Silver → Gold medallion architecture pattern using Unity Catalog managed tables.
 # MAGIC 
 # MAGIC ```
 # MAGIC ┌─────────────┐      ┌─────────────┐      ┌─────────────┐
 # MAGIC │   BRONZE    │ ──►  │   SILVER    │ ──►  │    GOLD     │
-# MAGIC │   (Raw)     │      │ (Cleansed)  │      │ (Curated)   │
+# MAGIC │  Raw Data   │      │  Cleansed   │      │  Business   │
+# MAGIC │             │      │  Validated  │      │  Aggregates │
 # MAGIC └─────────────┘      └─────────────┘      └─────────────┘
-# MAGIC    - Raw data          - Validated         - Aggregated
-# MAGIC    - Append-only       - Deduplicated      - Business-ready
-# MAGIC    - Source format     - Standard schema   - Star schema
 # MAGIC ```
 
 # COMMAND ----------
@@ -28,30 +21,20 @@
 
 from pyspark.sql.functions import *
 from pyspark.sql.types import *
-from delta.tables import DeltaTable
 from datetime import datetime, timedelta
 import random
 
-# Configure connection
-storage_account_name = dbutils.secrets.get(scope="adls-secrets", key="storage-account-name")
-client_id = dbutils.secrets.get(scope="adls-secrets", key="client-id")
-client_secret = dbutils.secrets.get(scope="adls-secrets", key="client-secret")
-tenant_id = dbutils.secrets.get(scope="adls-secrets", key="tenant-id")
+# Use the workspace catalog
+catalog_name = "dbw_adbxdemo_001"
 
-spark.conf.set(f"fs.azure.account.auth.type.{storage_account_name}.dfs.core.windows.net", "OAuth")
-spark.conf.set(f"fs.azure.account.oauth.provider.type.{storage_account_name}.dfs.core.windows.net", 
-               "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider")
-spark.conf.set(f"fs.azure.account.oauth2.client.id.{storage_account_name}.dfs.core.windows.net", client_id)
-spark.conf.set(f"fs.azure.account.oauth2.client.secret.{storage_account_name}.dfs.core.windows.net", client_secret)
-spark.conf.set(f"fs.azure.account.oauth2.client.endpoint.{storage_account_name}.dfs.core.windows.net", 
-               f"https://login.microsoftonline.com/{tenant_id}/oauth2/token")
+spark.sql(f"USE CATALOG {catalog_name}")
 
-# Define paths
-BRONZE_PATH = f"abfss://raw@{storage_account_name}.dfs.core.windows.net/medallion/bronze/"
-SILVER_PATH = f"abfss://processed@{storage_account_name}.dfs.core.windows.net/medallion/silver/"
-GOLD_PATH = f"abfss://curated@{storage_account_name}.dfs.core.windows.net/medallion/gold/"
+# Create schemas for each layer
+spark.sql("CREATE SCHEMA IF NOT EXISTS medallion_bronze")
+spark.sql("CREATE SCHEMA IF NOT EXISTS medallion_silver")
+spark.sql("CREATE SCHEMA IF NOT EXISTS medallion_gold")
 
-print("✅ Configuration complete")
+print(f"✅ Using catalog '{catalog_name}' with medallion_bronze, medallion_silver, medallion_gold schemas")
 
 # COMMAND ----------
 
@@ -60,44 +43,43 @@ print("✅ Configuration complete")
 
 # COMMAND ----------
 
-# Generate e-commerce transaction data
-def generate_transactions(n=10000):
-    products = ["Laptop", "Phone", "Tablet", "Headphones", "Watch", "Camera"]
-    cities = ["Sydney", "Melbourne", "Brisbane", "Perth", "Adelaide"]
+# Generate raw transaction data
+def generate_transactions(n=1000):
+    import builtins
+    products = ["Laptop", "Phone", "Tablet", "Monitor", "Keyboard", "Mouse", "Headphones", "Webcam"]
+    cities = ["Sydney", "Melbourne", "Brisbane", "Perth", "Adelaide", "Canberra", "Hobart", "Darwin"]
     
     data = []
     for i in range(n):
-        # Introduce some data quality issues for demo
-        product = random.choice(products) if random.random() > 0.05 else None  # 5% null
-        quantity = random.randint(1, 10) if random.random() > 0.03 else -1  # 3% invalid
-        price = round(random.uniform(50, 2000), 2)
+        # Introduce some data quality issues for Silver layer to clean
+        product = random.choice(products) if random.random() > 0.02 else None  # 2% null products
+        quantity = random.randint(-1, 10)  # Some negative quantities
         
         data.append((
-            f"TXN{i:08d}",
-            random.randint(1, 500),  # customer_id
+            f"TXN-{i:06d}",
+            random.randint(1, 500),
             product,
             quantity,
-            price,
+            builtins.round(random.uniform(10, 1000), 2),
             random.choice(cities),
-            (datetime.now() - timedelta(days=random.randint(0, 90))).isoformat(),
-            datetime.now().isoformat()  # ingestion time
+            (datetime.now() - timedelta(days=random.randint(0, 90))).strftime("%Y-%m-%d %H:%M:%S"),
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ))
     return data
 
-schema = StructType([
+transaction_schema = StructType([
     StructField("transaction_id", StringType(), False),
     StructField("customer_id", IntegerType(), False),
     StructField("product", StringType(), True),
-    StructField("quantity", IntegerType(), True),
+    StructField("quantity", IntegerType(), False),
     StructField("unit_price", DoubleType(), False),
     StructField("city", StringType(), False),
     StructField("transaction_date", StringType(), False),
-    StructField("ingestion_timestamp", StringType(), False),
+    StructField("ingestion_timestamp", StringType(), False)
 ])
 
-df_raw = spark.createDataFrame(generate_transactions(), schema)
-print(f"Generated {df_raw.count()} raw transactions")
-display(df_raw.limit(10))
+df_raw = spark.createDataFrame(generate_transactions(1000), transaction_schema)
+print(f"✅ Generated {df_raw.count()} raw transaction records")
 
 # COMMAND ----------
 
@@ -106,24 +88,21 @@ display(df_raw.limit(10))
 
 # COMMAND ----------
 
-# Write raw data to Bronze layer (append-only, preserve original format)
+# Add metadata columns
 df_bronze = df_raw \
     .withColumn("bronze_ingestion_time", current_timestamp()) \
-    .withColumn("source_file", lit("simulated_source"))
+    .withColumn("source_file", lit("simulated_ecommerce"))
 
-df_bronze.write \
-    .format("delta") \
-    .mode("append") \
-    .partitionBy("city") \
-    .save(f"{BRONZE_PATH}transactions/")
+# Create Bronze table
+spark.sql("USE SCHEMA medallion_bronze")
 
+df_bronze.write.mode("overwrite").saveAsTable("transactions")
 print(f"✅ Bronze layer: {df_bronze.count()} records written")
 
 # COMMAND ----------
 
-# Read Bronze table
-df_bronze_read = spark.read.format("delta").load(f"{BRONZE_PATH}transactions/")
-display(df_bronze_read.limit(5))
+# MAGIC %sql
+# MAGIC SELECT * FROM medallion_bronze.transactions LIMIT 5
 
 # COMMAND ----------
 
@@ -132,10 +111,9 @@ display(df_bronze_read.limit(5))
 
 # COMMAND ----------
 
-# Read from Bronze
-df_from_bronze = spark.read.format("delta").load(f"{BRONZE_PATH}transactions/")
+# Read from Bronze and apply quality rules
+df_from_bronze = spark.table("medallion_bronze.transactions")
 
-# Apply transformations
 df_silver = df_from_bronze \
     .filter(col("product").isNotNull()) \
     .filter(col("quantity") > 0) \
@@ -144,25 +122,34 @@ df_silver = df_from_bronze \
     .withColumn("silver_processed_time", current_timestamp()) \
     .dropDuplicates(["transaction_id"])
 
-# Data quality metrics
+# Quality metrics
 bronze_count = df_from_bronze.count()
 silver_count = df_silver.count()
-filtered_count = bronze_count - silver_count
+filtered_pct = ((bronze_count - silver_count) / bronze_count) * 100
 
 print(f"Bronze records: {bronze_count}")
 print(f"Silver records: {silver_count}")
-print(f"Filtered out: {filtered_count} ({(filtered_count/bronze_count)*100:.2f}%)")
+print(f"Filtered: {bronze_count - silver_count} records ({filtered_pct:.1f}%)")
 
 # COMMAND ----------
 
-# Write to Silver layer
-df_silver.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .partitionBy("city") \
-    .save(f"{SILVER_PATH}transactions/")
+# Write to Silver
+spark.sql("USE SCHEMA medallion_silver")
+
+df_silver.select(
+    "transaction_id", "customer_id", "product", "quantity", 
+    "unit_price", "city", "transaction_date", "total_amount", "silver_processed_time"
+).write.mode("overwrite").saveAsTable("transactions")
 
 print(f"✅ Silver layer: {silver_count} cleansed records written")
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT city, COUNT(*) as transactions, SUM(total_amount) as revenue
+# MAGIC FROM medallion_silver.transactions
+# MAGIC GROUP BY city
+# MAGIC ORDER BY revenue DESC
 
 # COMMAND ----------
 
@@ -176,10 +163,11 @@ print(f"✅ Silver layer: {silver_count} cleansed records written")
 
 # COMMAND ----------
 
-df_from_silver = spark.read.format("delta").load(f"{SILVER_PATH}transactions/")
+# Read from Silver
+df_from_silver = spark.table("medallion_silver.transactions")
 
 # Daily sales aggregation
-df_gold_daily_sales = df_from_silver \
+df_gold_daily = df_from_silver \
     .withColumn("sale_date", to_date(col("transaction_date"))) \
     .groupBy("sale_date", "city", "product") \
     .agg(
@@ -190,14 +178,15 @@ df_gold_daily_sales = df_from_silver \
     ) \
     .withColumn("gold_processed_time", current_timestamp())
 
-df_gold_daily_sales.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .partitionBy("sale_date") \
-    .save(f"{GOLD_PATH}daily_sales_summary/")
-
+# Write to Gold
+spark.sql("USE SCHEMA medallion_gold")
+df_gold_daily.write.mode("overwrite").saveAsTable("daily_sales_summary")
 print("✅ Gold layer: Daily sales summary created")
-display(df_gold_daily_sales.orderBy(desc("total_revenue")).limit(10))
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT * FROM medallion_gold.daily_sales_summary ORDER BY total_revenue DESC LIMIT 10
 
 # COMMAND ----------
 
@@ -222,13 +211,16 @@ df_gold_customer = df_from_silver \
                 .otherwise("Basic")) \
     .withColumn("gold_processed_time", current_timestamp())
 
-df_gold_customer.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{GOLD_PATH}customer_analytics/")
-
+df_gold_customer.write.mode("overwrite").saveAsTable("customer_analytics")
 print("✅ Gold layer: Customer analytics created")
-display(df_gold_customer.orderBy(desc("lifetime_value")).limit(10))
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT customer_segment, COUNT(*) as customers, AVG(lifetime_value) as avg_ltv
+# MAGIC FROM medallion_gold.customer_analytics
+# MAGIC GROUP BY customer_segment
+# MAGIC ORDER BY avg_ltv DESC
 
 # COMMAND ----------
 
@@ -247,43 +239,46 @@ df_gold_product = df_from_silver \
         avg("unit_price").alias("avg_selling_price"),
         countDistinct("customer_id").alias("unique_customers")
     ) \
-    .withColumn("revenue_rank", dense_rank().over(Window.orderBy(desc("total_revenue")))) \
     .withColumn("gold_processed_time", current_timestamp())
 
-from pyspark.sql.window import Window
-
-df_gold_product = df_from_silver \
-    .groupBy("product") \
-    .agg(
-        count("transaction_id").alias("total_orders"),
-        sum("quantity").alias("units_sold"),
-        sum("total_amount").alias("total_revenue"),
-        avg("unit_price").alias("avg_selling_price"),
-        countDistinct("customer_id").alias("unique_customers")
-    ) \
-    .withColumn("gold_processed_time", current_timestamp())
-
-df_gold_product.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save(f"{GOLD_PATH}product_performance/")
-
+df_gold_product.write.mode("overwrite").saveAsTable("product_performance")
 print("✅ Gold layer: Product performance created")
-display(df_gold_product.orderBy(desc("total_revenue")))
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT * FROM medallion_gold.product_performance ORDER BY total_revenue DESC
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Summary
 # MAGIC 
-# MAGIC | Layer | Path | Purpose | Records |
-# MAGIC |-------|------|---------|---------|
-# MAGIC | Bronze | `/raw/medallion/bronze/` | Raw, append-only | Original count |
-# MAGIC | Silver | `/processed/medallion/silver/` | Cleansed, validated | Filtered count |
-# MAGIC | Gold | `/curated/medallion/gold/` | Business aggregations | Aggregated |
+# MAGIC | Layer | Schema | Table | Description |
+# MAGIC |-------|--------|-------|-------------|
+# MAGIC | Bronze | medallion_bronze | transactions | Raw ingested data |
+# MAGIC | Silver | medallion_silver | transactions | Cleansed & validated |
+# MAGIC | Gold | medallion_gold | daily_sales_summary | Daily aggregations |
+# MAGIC | Gold | medallion_gold | customer_analytics | Customer metrics |
+# MAGIC | Gold | medallion_gold | product_performance | Product metrics |
 # MAGIC 
 # MAGIC ### Benefits of Medallion Architecture:
 # MAGIC 1. **Data Quality** - Progressive refinement at each layer
 # MAGIC 2. **Auditability** - Full lineage from source to consumption
 # MAGIC 3. **Flexibility** - Multiple Gold tables from single Silver source
 # MAGIC 4. **Performance** - Optimized aggregations in Gold layer
+# MAGIC 5. **Governance** - Unity Catalog for access control and lineage
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Final record counts
+# MAGIC SELECT 'medallion_bronze.transactions' as table_name, COUNT(*) as records FROM medallion_bronze.transactions
+# MAGIC UNION ALL
+# MAGIC SELECT 'medallion_silver.transactions', COUNT(*) FROM medallion_silver.transactions
+# MAGIC UNION ALL
+# MAGIC SELECT 'medallion_gold.daily_sales_summary', COUNT(*) FROM medallion_gold.daily_sales_summary
+# MAGIC UNION ALL
+# MAGIC SELECT 'medallion_gold.customer_analytics', COUNT(*) FROM medallion_gold.customer_analytics
+# MAGIC UNION ALL
+# MAGIC SELECT 'medallion_gold.product_performance', COUNT(*) FROM medallion_gold.product_performance

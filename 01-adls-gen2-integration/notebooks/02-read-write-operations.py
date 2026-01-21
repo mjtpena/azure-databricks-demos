@@ -1,47 +1,15 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 02 - Read/Write Operations with ADLS Gen2
+# MAGIC # 02 - Read/Write Operations with Unity Catalog
 # MAGIC 
-# MAGIC This notebook demonstrates various read/write patterns with ADLS Gen2.
+# MAGIC This notebook demonstrates various read/write patterns using Unity Catalog managed tables.
+# MAGIC 
+# MAGIC **Note:** This notebook uses Unity Catalog managed tables which store data in the workspace's managed storage.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Setup Connection
-
-# COMMAND ----------
-
-# Get credentials from secrets
-storage_account_name = dbutils.secrets.get(scope="adls-secrets", key="storage-account-name")
-client_id = dbutils.secrets.get(scope="adls-secrets", key="client-id")
-client_secret = dbutils.secrets.get(scope="adls-secrets", key="client-secret")
-tenant_id = dbutils.secrets.get(scope="adls-secrets", key="tenant-id")
-
-# Configure authentication
-spark.conf.set(f"fs.azure.account.auth.type.{storage_account_name}.dfs.core.windows.net", "OAuth")
-spark.conf.set(f"fs.azure.account.oauth.provider.type.{storage_account_name}.dfs.core.windows.net", 
-               "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider")
-spark.conf.set(f"fs.azure.account.oauth2.client.id.{storage_account_name}.dfs.core.windows.net", client_id)
-spark.conf.set(f"fs.azure.account.oauth2.client.secret.{storage_account_name}.dfs.core.windows.net", client_secret)
-spark.conf.set(f"fs.azure.account.oauth2.client.endpoint.{storage_account_name}.dfs.core.windows.net", 
-               f"https://login.microsoftonline.com/{tenant_id}/oauth2/token")
-
-# Container URLs
-raw_url = f"abfss://raw@{storage_account_name}.dfs.core.windows.net/"
-processed_url = f"abfss://processed@{storage_account_name}.dfs.core.windows.net/"
-curated_url = f"abfss://curated@{storage_account_name}.dfs.core.windows.net/"
-
-print("✅ Connection configured")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Write Operations
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### 1. Write CSV Files
+# MAGIC ## Setup
 
 # COMMAND ----------
 
@@ -50,14 +18,73 @@ from pyspark.sql.functions import *
 from datetime import datetime, timedelta
 import random
 
-# Generate sample customer data
-def generate_customers(n=1000):
+# Use the workspace default catalog
+catalog_name = "dbw_adbxdemo_001"
+schema_name = "adls_demo_sales"
+
+spark.sql(f"USE CATALOG {catalog_name}")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema_name}")
+spark.sql(f"USE SCHEMA {schema_name}")
+
+print(f"✅ Using catalog: {catalog_name}, schema: {schema_name}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Create Managed Tables
+
+# COMMAND ----------
+
+# Drop existing tables if they exist (for clean re-run)
+spark.sql("DROP TABLE IF EXISTS customers")
+spark.sql("DROP TABLE IF EXISTS customers_processed")
+spark.sql("DROP TABLE IF EXISTS orders")
+
+# Create managed table with sample customer data
+spark.sql("""
+CREATE TABLE customers (
+    customer_id INT,
+    name STRING,
+    email STRING,
+    city STRING,
+    tier STRING,
+    created_at TIMESTAMP
+) USING DELTA
+""")
+
+# Insert sample data
+spark.sql("""
+INSERT INTO customers VALUES
+    (1, 'Customer_1', 'customer1@example.com', 'Sydney', 'Gold', current_timestamp()),
+    (2, 'Customer_2', 'customer2@example.com', 'Melbourne', 'Silver', current_timestamp()),
+    (3, 'Customer_3', 'customer3@example.com', 'Brisbane', 'Bronze', current_timestamp()),
+    (4, 'Customer_4', 'customer4@example.com', 'Perth', 'Gold', current_timestamp()),
+    (5, 'Customer_5', 'customer5@example.com', 'Adelaide', 'Silver', current_timestamp())
+""")
+
+print("✅ Created managed table 'customers' with sample data")
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- View the table
+# MAGIC SELECT * FROM customers
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Write More Data Using DataFrame API
+
+# COMMAND ----------
+
+# Generate more customer data
+def generate_customers(n=100):
     data = []
-    for i in range(n):
+    for i in range(6, n + 6):
         data.append((
-            i + 1,
-            f"Customer_{i+1}",
-            f"customer_{i+1}@example.com",
+            i,
+            f"Customer_{i}",
+            f"customer_{i}@example.com",
             random.choice(["Sydney", "Melbourne", "Brisbane", "Perth", "Adelaide"]),
             random.choice(["Gold", "Silver", "Bronze"]),
             datetime.now() - timedelta(days=random.randint(1, 365))
@@ -73,129 +100,125 @@ schema = StructType([
     StructField("created_at", TimestampType(), False),
 ])
 
-df_customers = spark.createDataFrame(generate_customers(), schema)
+df_new_customers = spark.createDataFrame(generate_customers(), schema)
 
-# Write as CSV
-df_customers.write \
-    .format("csv") \
-    .option("header", "true") \
-    .mode("overwrite") \
-    .save(f"{raw_url}customers_csv/")
+# Append to existing table
+df_new_customers.write.mode("append").saveAsTable("customers")
+print(f"✅ Appended {df_new_customers.count()} customers")
 
-print(f"✅ Wrote {df_customers.count()} customers to CSV")
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Check total count by city and tier
+# MAGIC SELECT city, tier, COUNT(*) as count 
+# MAGIC FROM customers 
+# MAGIC GROUP BY city, tier 
+# MAGIC ORDER BY count DESC
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 2. Write Parquet Files
+# MAGIC ## Create Processed Table with Transformations
 
 # COMMAND ----------
 
-# Write as Parquet (columnar format, better for analytics)
-df_customers.write \
-    .format("parquet") \
-    .mode("overwrite") \
-    .save(f"{raw_url}customers_parquet/")
+# Read and transform data
+df_processed = spark.table("customers") \
+    .withColumn("processed_at", current_timestamp()) \
+    .withColumn("tier_code", 
+                when(col("tier") == "Gold", 1)
+                .when(col("tier") == "Silver", 2)
+                .otherwise(3))
 
-print("✅ Wrote customers to Parquet format")
+# Create processed table
+df_processed.write.mode("overwrite").saveAsTable("customers_processed")
+print(f"✅ Created processed table with {df_processed.count()} records")
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ### 3. Write Delta Tables (Recommended)
-
-# COMMAND ----------
-
-# Write as Delta with partitioning
-df_customers.write \
-    .format("delta") \
-    .partitionBy("city") \
-    .mode("overwrite") \
-    .save(f"{processed_url}customers_delta/")
-
-print("✅ Wrote customers to Delta format with city partitioning")
+# MAGIC %sql
+# MAGIC -- Verify processed table
+# MAGIC DESCRIBE EXTENDED customers_processed
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Read Operations
+# MAGIC ## Create Orders Table for Joins
+
+# COMMAND ----------
+
+# Generate order data
+def generate_orders(n=500):
+    import builtins
+    data = []
+    for i in range(1, n + 1):
+        data.append((
+            i,
+            random.randint(1, 105),  # customer_id
+            random.choice(["Laptop", "Phone", "Tablet", "Monitor", "Keyboard"]),
+            random.randint(1, 5),
+            builtins.round(random.uniform(50, 2000), 2),
+            datetime.now() - timedelta(days=random.randint(1, 90))
+        ))
+    return data
+
+order_schema = StructType([
+    StructField("order_id", IntegerType(), False),
+    StructField("customer_id", IntegerType(), False),
+    StructField("product", StringType(), False),
+    StructField("quantity", IntegerType(), False),
+    StructField("total_amount", DoubleType(), False),
+    StructField("order_date", TimestampType(), False),
+])
+
+df_orders = spark.createDataFrame(generate_orders(), order_schema)
+df_orders.write.mode("overwrite").saveAsTable("orders")
+print(f"✅ Created orders table with {df_orders.count()} records")
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- View orders
+# MAGIC SELECT * FROM orders LIMIT 10
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 1. Read CSV Files
+# MAGIC ## Join Operations
 
 # COMMAND ----------
 
-df_from_csv = spark.read \
-    .format("csv") \
-    .option("header", "true") \
-    .option("inferSchema", "true") \
-    .load(f"{raw_url}customers_csv/")
-
-display(df_from_csv.limit(5))
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### 2. Read Parquet Files
-
-# COMMAND ----------
-
-df_from_parquet = spark.read \
-    .format("parquet") \
-    .load(f"{raw_url}customers_parquet/")
-
-display(df_from_parquet.limit(5))
+# MAGIC %sql
+# MAGIC -- Customer order summary
+# MAGIC SELECT 
+# MAGIC     c.customer_id,
+# MAGIC     c.name,
+# MAGIC     c.city,
+# MAGIC     c.tier,
+# MAGIC     COUNT(o.order_id) as total_orders,
+# MAGIC     SUM(o.total_amount) as total_spent
+# MAGIC FROM customers c
+# MAGIC LEFT JOIN orders o ON c.customer_id = o.customer_id
+# MAGIC GROUP BY c.customer_id, c.name, c.city, c.tier
+# MAGIC HAVING total_orders > 0
+# MAGIC ORDER BY total_spent DESC
+# MAGIC LIMIT 10
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### 3. Read Delta Tables
-
-# COMMAND ----------
-
-df_from_delta = spark.read \
-    .format("delta") \
-    .load(f"{processed_url}customers_delta/")
-
-# Delta supports time travel
-print(f"Current version: {spark.sql(f'DESCRIBE HISTORY delta.`{processed_url}customers_delta/`').count()} versions")
-display(df_from_delta.limit(5))
+# MAGIC ## Delta Table Features
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Advanced Operations
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### Schema Evolution with Delta
-
-# COMMAND ----------
-
-# Add new column and merge schema
-df_with_new_col = df_customers.withColumn("loyalty_points", (rand() * 1000).cast("int"))
-
-df_with_new_col.write \
-    .format("delta") \
-    .option("mergeSchema", "true") \
-    .mode("append") \
-    .save(f"{processed_url}customers_delta/")
-
-print("✅ Appended data with schema evolution")
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ### Delta MERGE (Upsert) Operation
+# MAGIC ### MERGE (Upsert) Operation
 
 # COMMAND ----------
 
 from delta.tables import DeltaTable
 
-# Create updates
+# Create update data
 updates_data = [
     (1, "Customer_1_Updated", "updated@example.com", "Sydney", "Platinum", datetime.now()),
     (9999, "New_Customer", "new@example.com", "Perth", "Bronze", datetime.now()),
@@ -204,7 +227,7 @@ updates_data = [
 df_updates = spark.createDataFrame(updates_data, schema)
 
 # Perform MERGE
-delta_table = DeltaTable.forPath(spark, f"{processed_url}customers_delta/")
+delta_table = DeltaTable.forName(spark, "customers")
 
 delta_table.alias("target") \
     .merge(df_updates.alias("source"), "target.customer_id = source.customer_id") \
@@ -216,39 +239,61 @@ print("✅ MERGE operation completed")
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ### Time Travel Query
-
-# COMMAND ----------
-
-# Read previous version
-df_version_0 = spark.read \
-    .format("delta") \
-    .option("versionAsOf", 0) \
-    .load(f"{processed_url}customers_delta/")
-
-print(f"Version 0 count: {df_version_0.count()}")
-
-# Read current version
-df_current = spark.read \
-    .format("delta") \
-    .load(f"{processed_url}customers_delta/")
-
-print(f"Current version count: {df_current.count()}")
+# MAGIC %sql
+# MAGIC -- Verify updates
+# MAGIC SELECT * FROM customers WHERE customer_id IN (1, 9999)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Performance Tips
-# MAGIC 
-# MAGIC 1. **Use Delta format** - Best performance, ACID transactions, time travel
-# MAGIC 2. **Partition wisely** - Partition by columns used in filters (e.g., date, region)
-# MAGIC 3. **Z-ORDER** - Optimize data layout for common query patterns
-# MAGIC 4. **OPTIMIZE** - Compact small files for better read performance
+# MAGIC ### Time Travel
 
 # COMMAND ----------
 
 # MAGIC %sql
-# MAGIC -- Optimize Delta table
-# MAGIC -- OPTIMIZE delta.`abfss://processed@<storage_account>.dfs.core.windows.net/customers_delta/`
-# MAGIC -- ZORDER BY (city, tier)
+# MAGIC -- View table history
+# MAGIC DESCRIBE HISTORY customers
+
+# COMMAND ----------
+
+# Read previous version
+history_df = spark.sql("DESCRIBE HISTORY customers")
+latest_version = int(history_df.select("version").first()[0])
+
+if latest_version > 0:
+    df_version_0 = spark.read.format("delta").option("versionAsOf", 0).table("customers")
+    df_current = spark.table("customers")
+    print(f"Version 0 count: {df_version_0.count()}")
+    print(f"Current version ({latest_version}) count: {df_current.count()}")
+else:
+    print("Only one version exists")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Summary
+# MAGIC 
+# MAGIC | Table | Type | Description |
+# MAGIC |-------|------|-------------|
+# MAGIC | customers | Managed Delta | Customer master data |
+# MAGIC | customers_processed | Managed Delta | Enriched customer data |
+# MAGIC | orders | Managed Delta | Order transactions |
+# MAGIC 
+# MAGIC **Key Features Demonstrated:**
+# MAGIC - Unity Catalog managed tables
+# MAGIC - Delta Lake format for ACID transactions
+# MAGIC - DataFrame API for data manipulation
+# MAGIC - MERGE (upsert) operations
+# MAGIC - Time travel queries
+# MAGIC - SQL analytics
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Final summary
+# MAGIC SELECT 
+# MAGIC     'customers' as table_name, COUNT(*) as record_count FROM customers
+# MAGIC UNION ALL
+# MAGIC SELECT 'customers_processed', COUNT(*) FROM customers_processed
+# MAGIC UNION ALL
+# MAGIC SELECT 'orders', COUNT(*) FROM orders

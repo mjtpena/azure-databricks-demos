@@ -39,6 +39,7 @@ print("✅ Configuration loaded")
 
 # Generate customer data
 def generate_customers(n=100):
+    import builtins
     regions = ["APAC", "EMEA", "Americas"]
     data = []
     for i in range(n):
@@ -51,7 +52,7 @@ def generate_customers(n=100):
             "tier": random.choice(["Gold", "Silver", "Bronze"]),
             "createdAt": (datetime.now() - timedelta(days=random.randint(1, 365))).isoformat(),
             "totalOrders": random.randint(0, 50),
-            "lifetimeValue": round(random.uniform(100, 10000), 2)
+            "lifetimeValue": builtins.round(random.uniform(100, 10000), 2)
         })
     return data
 
@@ -80,6 +81,7 @@ def generate_orders(n=500):
     products = ["Surface Pro 9", "Surface Laptop 5", "iPhone 15 Pro", "Galaxy S24 Ultra", "iPad Pro 12.9"]
     statuses = ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"]
     
+    import builtins
     data = []
     for i in range(n):
         order_date = datetime.now() - timedelta(days=random.randint(0, 90))
@@ -89,7 +91,7 @@ def generate_orders(n=500):
             "customerId": f"CUST{random.randint(0, 99):05d}",
             "product": random.choice(products),
             "quantity": random.randint(1, 5),
-            "unitPrice": round(random.uniform(100, 2000), 2),
+            "unitPrice": builtins.round(random.uniform(100, 2000), 2),
             "status": random.choice(statuses),
             "orderDate": order_date.isoformat(),
             "shippingAddress": {
