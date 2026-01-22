@@ -12,7 +12,7 @@
 # COMMAND ----------
 
 # Install OpenAI SDK
-%pip install openai>=1.0.0
+%pip install openai>=1.0.0 mlflow
 dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -44,7 +44,7 @@ print("✅ Azure OpenAI client initialized")
 
 # Simple chat completion
 response = client.chat.completions.create(
-    model="gpt-4",  # Your deployment name
+    model="gpt-4o",  # Your deployment name (gpt-4o, gpt-4o-mini)
     messages=[
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "What is Microsoft Fabric?"}
@@ -65,7 +65,7 @@ print(response.choices[0].message.content)
 
 # JSON mode for structured output
 response = client.chat.completions.create(
-    model="gpt-4-turbo",
+    model="gpt-4o",  # Using gpt-4o which supports JSON mode
     response_format={"type": "json_object"},
     messages=[
         {"role": "system", "content": "You are an API that returns JSON. Extract information from text."},
@@ -92,7 +92,7 @@ print(response.choices[0].message.content)
 
 # Stream response for better UX
 stream = client.chat.completions.create(
-    model="gpt-4",
+    model="gpt-4o",
     messages=[
         {"role": "system", "content": "You are a technical writer."},
         {"role": "user", "content": "Write a brief introduction to Azure Databricks Vector Search."}
@@ -104,7 +104,7 @@ stream = client.chat.completions.create(
 
 print("Streaming Response:")
 for chunk in stream:
-    if chunk.choices[0].delta.content is not None:
+    if chunk.choices and len(chunk.choices) > 0 and chunk.choices[0].delta.content is not None:
         print(chunk.choices[0].delta.content, end="")
 print()
 
@@ -162,7 +162,7 @@ tools = [
 
 # Chat with function calling
 response = client.chat.completions.create(
-    model="gpt-4",
+    model="gpt-4o",
     messages=[
         {"role": "system", "content": "You are a data assistant that helps users query customer data."},
         {"role": "user", "content": "Get the email and order count for customer CUST001"}
@@ -271,7 +271,7 @@ print(f"First 10 values: {embedding[:10]}")
 # COMMAND ----------
 
 # Track token usage
-def chat_with_usage(messages, model="gpt-4"):
+def chat_with_usage(messages, model="gpt-4o"):
     """Chat and return usage statistics"""
     response = client.chat.completions.create(
         model=model,

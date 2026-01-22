@@ -67,8 +67,8 @@ for cat in catalogs:
 
 # COMMAND ----------
 
-# Get catalog details
-catalog_name = "main"  # Default catalog
+# Get catalog details - use workspace catalog
+catalog_name = "dbw_adbxdemo_001"  # Workspace catalog
 
 # List schemas in catalog
 schemas = spark.sql(f"SHOW SCHEMAS IN {catalog_name}").collect()
@@ -157,42 +157,25 @@ if tables:
 def create_table_entity(metadata, collection_name):
     """Create a Purview entity from table metadata"""
     
-    # Create table entity
+    # Create table entity - using databricks_table type which exists in Purview
     table_entity = AtlasEntity(
         name=metadata["name"],
-        typeName="azure_databricks_table",  # Or custom type
+        typeName="databricks_table",
         qualified_name=f"databricks://{metadata['qualified_name']}",
         guid=guid_tracker.get_guid(),
         attributes={
-            "catalog": metadata["catalog"],
-            "schema": metadata["schema"],
-            "location": metadata.get("location", ""),
-            "format": metadata.get("format", "delta"),
-            "owner": metadata.get("owner", ""),
-            "description": f"Unity Catalog table: {metadata['qualified_name']}"
+            "description": f"Unity Catalog table: {metadata['qualified_name']} | Catalog: {metadata['catalog']} | Schema: {metadata['schema']} | Format: {metadata.get('format', 'delta')}"
         }
     )
     
     return table_entity
 
 def create_column_entities(metadata, table_guid):
-    """Create column entities for a table"""
+    """Create column entities for a table - note: columns are typically part of table schema, not separate entities"""
     
+    # For simplicity, we'll skip creating separate column entities
+    # In a real scenario, you'd create custom types or use azure_sql_column if available
     columns = []
-    for col in metadata["columns"]:
-        col_entity = AtlasEntity(
-            name=col["name"],
-            typeName="azure_databricks_column",
-            qualified_name=f"databricks://{metadata['qualified_name']}#{col['name']}",
-            guid=guid_tracker.get_guid(),
-            attributes={
-                "data_type": col["data_type"],
-                "description": col.get("comment", ""),
-                "table": {"guid": table_guid}
-            }
-        )
-        columns.append(col_entity)
-    
     return columns
 
 # COMMAND ----------
@@ -262,10 +245,12 @@ def sync_all_tables_to_purview(catalog, schema, collection_name="root"):
     
     return results
 
-# Example: Sync all tables (uncomment to run)
-# sync_results = sync_all_tables_to_purview(catalog_name, schema_name)
-# for r in sync_results:
-#     print(f"{r['table']}: {r['status']}")
+# Sync all tables to Purview
+print(f"Syncing tables from {catalog_name}.{schema_name} to Purview...")
+sync_results = sync_all_tables_to_purview(catalog_name, schema_name)
+print("\nSync Results:")
+for r in sync_results:
+    print(f"  {r['table']}: {r['status']}")
 
 # COMMAND ----------
 
@@ -398,10 +383,11 @@ def search_purview_assets(query, entity_type=None, limit=10):
     return results
 
 # Search for uploaded assets
-# results = search_purview_assets("databricks")
-# print("Databricks assets in Purview:")
-# for item in results.get("value", []):
-#     print(f"  - {item.get('name')}: {item.get('qualifiedName')}")
+print("\nSearching for Databricks assets in Purview...")
+results = search_purview_assets("databricks")
+print("Databricks assets in Purview:")
+for item in results.get("value", []):
+    print(f"  - {item.get('name')}: {item.get('qualifiedName')}")
 
 # COMMAND ----------
 

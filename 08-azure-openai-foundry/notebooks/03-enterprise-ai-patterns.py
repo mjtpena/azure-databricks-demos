@@ -148,18 +148,18 @@ class ResponseCache:
         self.cache = {}
         self.ttl = ttl_seconds
     
-    def _hash_key(self, messages, model, **kwargs):
+    def _hash_key(self, messages, model, extra_params=None):
         """Create hash key from request parameters"""
         key_data = json.dumps({
             "messages": messages,
             "model": model,
-            **kwargs
+            "params": extra_params or {}
         }, sort_keys=True)
         return hashlib.md5(key_data.encode()).hexdigest()
     
-    def get(self, messages, model, **kwargs):
+    def get(self, messages, model, extra_params=None):
         """Get cached response if available"""
-        key = self._hash_key(messages, model, **kwargs)
+        key = self._hash_key(messages, model, extra_params)
         if key in self.cache:
             entry = self.cache[key]
             if time.time() - entry["time"] < self.ttl:
@@ -169,9 +169,9 @@ class ResponseCache:
                 del self.cache[key]
         return None
     
-    def set(self, messages, model, response, **kwargs):
+    def set(self, messages, model, response, extra_params=None):
         """Cache a response"""
-        key = self._hash_key(messages, model, **kwargs)
+        key = self._hash_key(messages, model, extra_params)
         self.cache[key] = {
             "response": response,
             "time": time.time()
@@ -186,14 +186,14 @@ cache = ResponseCache(ttl_seconds=3600)
 def cached_completion(messages, model="gpt-4o", use_cache=True, **kwargs):
     """Completion with caching"""
     if use_cache:
-        cached = cache.get(messages, model, **kwargs)
+        cached = cache.get(messages, model, extra_params=kwargs if kwargs else None)
         if cached:
             return cached
     
     response = rate_limited_completion(messages, model, **kwargs)
     
     if use_cache:
-        cache.set(messages, model, response, **kwargs)
+        cache.set(messages, model, response, extra_params=kwargs if kwargs else None)
     
     return response
 
@@ -232,11 +232,39 @@ class EntityType(str, Enum):
     LOCATION = "location"
     DATE = "date"
     PRODUCT = "product"
+    EVENT = "event"
+    TECHNOLOGY = "technology"
+    OTHER = "other"
 
 class ExtractedEntity(BaseModel):
     text: str
     entity_type: EntityType
     confidence: float = Field(ge=0.0, le=1.0)
+    
+    @validator("entity_type", pre=True)
+    def normalize_entity_type(cls, v):
+        """Normalize entity type to valid enum value"""
+        if isinstance(v, str):
+            v = v.lower().strip()
+            # Map common variations to valid types
+            type_map = {
+                "company": "organization",
+                "org": "organization",
+                "place": "location",
+                "city": "location",
+                "time": "date",
+                "datetime": "date",
+                "software": "technology",
+                "tech": "technology",
+                "conference": "event",
+                "meeting": "event"
+            }
+            v = type_map.get(v, v)
+            # If still not valid, use 'other'
+            valid_types = ["person", "organization", "location", "date", "product", "event", "technology", "other"]
+            if v not in valid_types:
+                v = "other"
+        return v
 
 class AnalysisRequest(BaseModel):
     text: str = Field(min_length=1, max_length=10000)
@@ -456,13 +484,13 @@ def monitored_completion(messages, model="gpt-4o", **kwargs):
     
     try:
         # Check cache first
-        cached_response = cache.get(messages, model, **kwargs)
+        cached_response = cache.get(messages, model, extra_params=kwargs if kwargs else None)
         if cached_response:
             cached = True
             response = cached_response
         else:
             response = rate_limited_completion(messages, model, **kwargs)
-            cache.set(messages, model, response, **kwargs)
+            cache.set(messages, model, response, extra_params=kwargs if kwargs else None)
         
         metric = APICallMetrics(
             timestamp=datetime.now().isoformat(),
@@ -597,20 +625,20 @@ class ModelRouter:
     def __init__(self, client):
         self.client = client
         
-        # Model configurations
+        # Model configurations - use deployed model names
         self.models = {
             "simple": {
-                "name": "gpt-35-turbo",
+                "name": "gpt-4o-mini",  # Cost-effective for simple tasks
                 "cost_per_1k_tokens": 0.002,
                 "max_complexity": 0.3
             },
             "standard": {
-                "name": "gpt-4",
-                "cost_per_1k_tokens": 0.03,
+                "name": "gpt-4o",  # Balanced performance
+                "cost_per_1k_tokens": 0.015,
                 "max_complexity": 0.7
             },
             "advanced": {
-                "name": "gpt-4",
+                "name": "gpt-4o",  # Best for complex tasks
                 "cost_per_1k_tokens": 0.03,
                 "max_complexity": 1.0
             }
@@ -714,7 +742,7 @@ class EnterpriseAIService:
         
         # Check cache
         if use_cache:
-            cached = self.cache.get(messages, kwargs.get("model", "gpt-4"), **kwargs)
+            cached = self.cache.get(messages, kwargs.get("model", "gpt-4o"), extra_params=kwargs if kwargs else None)
             if cached:
                 return cached
         
@@ -732,7 +760,7 @@ class EnterpriseAIService:
         
         # Cache response
         if use_cache:
-            self.cache.set(messages, kwargs.get("model", "gpt-4"), response, **kwargs)
+            self.cache.set(messages, kwargs.get("model", "gpt-4o"), response, extra_params=kwargs if kwargs else None)
         
         # Sanitize output
         if moderate and response.choices[0].message.content:

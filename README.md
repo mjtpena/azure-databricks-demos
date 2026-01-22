@@ -8,6 +8,8 @@ A comprehensive collection of tutorials and best practices for integrating **Azu
 
 ## 🎯 Overview
 
+> **New to Azure Databricks?** 👉 Start with our [Getting Started Guide](./docs/GETTING_STARTED.md) for a structured learning path!
+
 Whether you're building data platforms, implementing AI/ML pipelines, or creating data-driven applications, this repository provides production-ready examples for:
 
 - **Data Integration**: ADLS Gen2, Cosmos DB, Data Lake
@@ -60,6 +62,8 @@ Whether you're building data platforms, implementing AI/ML pipelines, or creatin
 | [07-chat-completion-model](./07-chat-completion-model/) | Chat completion model integration |
 | [08-azure-openai-foundry](./08-azure-openai-foundry/) | Microsoft Foundry with Azure OpenAI |
 | [09-unity-catalog-purview](./09-unity-catalog-purview/) | Unity Catalog in Microsoft Purview |
+| [10-azure-data-factory](./10-azure-data-factory/) | Azure Data Factory orchestration |
+| [11-fabric-mirroring](./11-fabric-mirroring/) | Microsoft Fabric mirroring scenarios |
 
 ## 🚀 Getting Started
 
@@ -160,14 +164,14 @@ This project is licensed under the MIT License - see the [LICENSE](./LICENSE) fi
 
 ## 👥 Authors
 
-- **Michael John Peña** - Initial work
+- **Michael John Peña** - Initial work - [GitHub](https://github.com/mjtpena)
 
-See also the list of [contributors](https://github.com/your-org/azdbx/graphs/contributors) who participated in this project.
+See also the list of [contributors](https://github.com/mjtpena/azure-databricks-demos/graphs/contributors) who participated in this project.
 
 ## 💬 Support & Community
 
-- 📖 Check the [Discussions](https://github.com/your-org/azdbx/discussions) tab for Q&A
-- 🐛 Report bugs via [Issues](https://github.com/your-org/azdbx/issues)
+- 📖 Check the [Discussions](https://github.com/mjtpena/azure-databricks-demos/discussions) tab for Q&A
+- 🐛 Report bugs via [Issues](https://github.com/mjtpena/azure-databricks-demos/issues)
 - ⭐ Star this repository if you find it helpful
 
 ## 📋 Roadmap

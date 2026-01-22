@@ -70,8 +70,14 @@ print("✅ Clients initialized")
 # COMMAND ----------
 
 # MAGIC %sql
+# MAGIC -- First, create the schema in the workspace catalog
+# MAGIC CREATE SCHEMA IF NOT EXISTS dbw_adbxdemo_001.lineage_demo;
+
+# COMMAND ----------
+
+# MAGIC %sql
 # MAGIC -- Create source table
-# MAGIC CREATE TABLE IF NOT EXISTS lineage_demo.raw_sales (
+# MAGIC CREATE TABLE IF NOT EXISTS dbw_adbxdemo_001.lineage_demo.raw_sales (
 # MAGIC     transaction_id STRING,
 # MAGIC     customer_id STRING,
 # MAGIC     product_id STRING,
@@ -82,7 +88,7 @@ print("✅ Clients initialized")
 # MAGIC USING DELTA;
 # MAGIC 
 # MAGIC -- Insert sample data
-# MAGIC INSERT INTO lineage_demo.raw_sales VALUES
+# MAGIC INSERT INTO dbw_adbxdemo_001.lineage_demo.raw_sales VALUES
 # MAGIC     ('T001', 'C001', 'P001', 2, 29.99, '2024-01-15'),
 # MAGIC     ('T002', 'C002', 'P002', 1, 49.99, '2024-01-15'),
 # MAGIC     ('T003', 'C001', 'P003', 3, 19.99, '2024-01-16');
@@ -91,7 +97,7 @@ print("✅ Clients initialized")
 
 # MAGIC %sql
 # MAGIC -- Create transformed table (Bronze to Silver)
-# MAGIC CREATE TABLE IF NOT EXISTS lineage_demo.clean_sales AS
+# MAGIC CREATE TABLE IF NOT EXISTS dbw_adbxdemo_001.lineage_demo.clean_sales AS
 # MAGIC SELECT 
 # MAGIC     transaction_id,
 # MAGIC     customer_id,
@@ -100,20 +106,20 @@ print("✅ Clients initialized")
 # MAGIC     unit_price,
 # MAGIC     quantity * unit_price AS total_amount,
 # MAGIC     transaction_date
-# MAGIC FROM lineage_demo.raw_sales
+# MAGIC FROM dbw_adbxdemo_001.lineage_demo.raw_sales
 # MAGIC WHERE quantity > 0;
 
 # COMMAND ----------
 
 # MAGIC %sql
 # MAGIC -- Create aggregated table (Silver to Gold)
-# MAGIC CREATE TABLE IF NOT EXISTS lineage_demo.sales_summary AS
+# MAGIC CREATE TABLE IF NOT EXISTS dbw_adbxdemo_001.lineage_demo.sales_summary AS
 # MAGIC SELECT 
 # MAGIC     customer_id,
 # MAGIC     COUNT(*) AS transaction_count,
 # MAGIC     SUM(total_amount) AS total_revenue,
 # MAGIC     AVG(total_amount) AS avg_transaction_value
-# MAGIC FROM lineage_demo.clean_sales
+# MAGIC FROM dbw_adbxdemo_001.lineage_demo.clean_sales
 # MAGIC GROUP BY customer_id;
 
 # COMMAND ----------
@@ -127,14 +133,14 @@ def create_lineage_entry(
     source_qualified_name,
     target_qualified_name,
     process_name,
-    process_type="databricks_spark_job"
+    process_type="Process"
 ):
     """Create a lineage entry between source and target"""
     
-    # Create source entity reference
+    # Create source entity reference - use databricks_table type
     source_entity = AtlasEntity(
         name=source_qualified_name.split(".")[-1],
-        typeName="azure_databricks_table",
+        typeName="databricks_table",
         qualified_name=f"databricks://{source_qualified_name}",
         guid=guid_tracker.get_guid()
     )
@@ -142,7 +148,7 @@ def create_lineage_entry(
     # Create target entity reference
     target_entity = AtlasEntity(
         name=target_qualified_name.split(".")[-1],
-        typeName="azure_databricks_table",
+        typeName="databricks_table",
         qualified_name=f"databricks://{target_qualified_name}",
         guid=guid_tracker.get_guid()
     )
@@ -156,8 +162,7 @@ def create_lineage_entry(
         inputs=[source_entity],
         outputs=[target_entity],
         attributes={
-            "description": f"Transformation from {source_qualified_name} to {target_qualified_name}",
-            "transformation_type": "Spark SQL"
+            "description": f"Transformation from {source_qualified_name} to {target_qualified_name}"
         }
     )
     
@@ -173,17 +178,18 @@ def create_lineage_entry(
         return None
 
 # Create lineage for our demo tables
-# create_lineage_entry(
-#     "main.lineage_demo.raw_sales",
-#     "main.lineage_demo.clean_sales",
-#     "bronze_to_silver_transform"
-# )
+print("Creating lineage entries in Purview...")
+create_lineage_entry(
+    "dbw_adbxdemo_001.lineage_demo.raw_sales",
+    "dbw_adbxdemo_001.lineage_demo.clean_sales",
+    "bronze_to_silver_transform"
+)
 
-# create_lineage_entry(
-#     "main.lineage_demo.clean_sales",
-#     "main.lineage_demo.sales_summary",
-#     "silver_to_gold_aggregation"
-# )
+create_lineage_entry(
+    "dbw_adbxdemo_001.lineage_demo.clean_sales",
+    "dbw_adbxdemo_001.lineage_demo.sales_summary",
+    "silver_to_gold_aggregation"
+)
 
 # COMMAND ----------
 
@@ -210,13 +216,30 @@ def create_column_lineage(
             "Transformation": transformation
         })
     
-    process_name = f"col_lineage_{target_table}_{target_column}"
+    process_name = f"col_lineage_{target_table.replace('.', '_')}_{target_column}"
+    
+    # Create source and target entities for the process
+    source_entity = AtlasEntity(
+        name=source_table.split(".")[-1],
+        typeName="databricks_table",
+        qualified_name=f"databricks://{source_table}",
+        guid=guid_tracker.get_guid()
+    )
+    
+    target_entity = AtlasEntity(
+        name=target_table.split(".")[-1],
+        typeName="databricks_table",
+        qualified_name=f"databricks://{target_table}",
+        guid=guid_tracker.get_guid()
+    )
     
     process_entity = AtlasProcess(
         name=process_name,
-        typeName="databricks_column_transformation",
+        typeName="Process",
         qualified_name=f"databricks://column_process/{process_name}",
         guid=guid_tracker.get_guid(),
+        inputs=[source_entity],
+        outputs=[target_entity],
         attributes={
             "columnMapping": json.dumps(column_mappings),
             "transformation_logic": transformation
@@ -224,7 +247,7 @@ def create_column_lineage(
     )
     
     try:
-        result = atlas_client.upload_entities([process_entity])
+        result = atlas_client.upload_entities([source_entity, target_entity, process_entity])
         print(f"✅ Created column lineage for {target_column}")
         return result
     except Exception as e:
@@ -232,13 +255,14 @@ def create_column_lineage(
         return None
 
 # Example: total_amount = quantity * unit_price
-# create_column_lineage(
-#     "main.lineage_demo.raw_sales",
-#     ["quantity", "unit_price"],
-#     "main.lineage_demo.clean_sales",
-#     "total_amount",
-#     "quantity * unit_price"
-# )
+print("Creating column-level lineage...")
+create_column_lineage(
+    "dbw_adbxdemo_001.lineage_demo.raw_sales",
+    ["quantity", "unit_price"],
+    "dbw_adbxdemo_001.lineage_demo.clean_sales",
+    "total_amount",
+    "quantity * unit_price"
+)
 
 # COMMAND ----------
 
@@ -304,7 +328,8 @@ def list_classifications():
     
     return classifications
 
-# classifications = list_classifications()
+print("\nListing available classifications...")
+classifications = list_classifications()
 
 # COMMAND ----------
 
@@ -377,20 +402,21 @@ def create_custom_classification(name, description, entity_types=None):
         return None
 
 # Create custom classifications for data quality
-# create_custom_classification(
-#     "DATA_QUALITY_VERIFIED",
-#     "Data has passed quality checks"
-# )
+print("\nCreating custom classifications...")
+create_custom_classification(
+    "DATA_QUALITY_VERIFIED",
+    "Data has passed quality checks"
+)
 
-# create_custom_classification(
-#     "SENSITIVE_FINANCIAL_DATA",
-#     "Contains sensitive financial information"
-# )
+create_custom_classification(
+    "SENSITIVE_FINANCIAL_DATA",
+    "Contains sensitive financial information"
+)
 
-# create_custom_classification(
-#     "ML_TRAINING_DATA",
-#     "Approved for use in ML model training"
-# )
+create_custom_classification(
+    "ML_TRAINING_DATA",
+    "Approved for use in ML model training"
+)
 
 # COMMAND ----------
 
@@ -422,7 +448,8 @@ def list_glossary_terms():
         print(f"Error: {e}")
         return None
 
-# list_glossary_terms()
+print("\nListing glossary terms...")
+list_glossary_terms()
 
 # COMMAND ----------
 

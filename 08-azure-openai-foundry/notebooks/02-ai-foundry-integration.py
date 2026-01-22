@@ -11,7 +11,7 @@
 
 # COMMAND ----------
 
-%pip install openai>=1.0.0 langchain langchain-openai langchain-community faiss-cpu
+%pip install openai>=1.0.0 --quiet
 dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -111,12 +111,15 @@ response = client.chat.completions.create(
 )
 
 print("Model Response:")
-print(response.choices[0].message)
+if response.choices and len(response.choices) > 0:
+    print(response.choices[0].message)
 
-if response.choices[0].message.tool_calls:
-    for tool_call in response.choices[0].message.tool_calls:
-        print(f"\nFunction to call: {tool_call.function.name}")
-        print(f"Arguments: {tool_call.function.arguments}")
+    if response.choices[0].message.tool_calls:
+        for tool_call in response.choices[0].message.tool_calls:
+            print(f"\nFunction to call: {tool_call.function.name}")
+            print(f"Arguments: {tool_call.function.arguments}")
+else:
+    print("No response choices returned")
 
 # COMMAND ----------
 
@@ -239,7 +242,7 @@ def stream_response(prompt, model="gpt-4o"):
     
     full_response = ""
     for chunk in stream:
-        if chunk.choices[0].delta.content:
+        if chunk.choices and len(chunk.choices) > 0 and chunk.choices[0].delta.content:
             content = chunk.choices[0].delta.content
             print(content, end="", flush=True)
             full_response += content
@@ -321,17 +324,31 @@ display(df)
 # COMMAND ----------
 
 # Process with Pandas UDF for better performance
+# Note: We need to create the client inside the UDF to avoid serialization issues
 from pyspark.sql.functions import pandas_udf
 import pandas as pd
+
+# Broadcast the credentials (these are simple strings that can be serialized)
+endpoint_bc = spark.sparkContext.broadcast(dbutils.secrets.get(scope="azure-openai", key="endpoint"))
+api_key_bc = spark.sparkContext.broadcast(dbutils.secrets.get(scope="azure-openai", key="api-key"))
 
 @pandas_udf(StringType())
 def classify_sentiment(texts: pd.Series) -> pd.Series:
     """Classify sentiment for a batch of texts"""
+    from openai import AzureOpenAI
+    
+    # Create client inside UDF to avoid serialization issues
+    local_client = AzureOpenAI(
+        azure_endpoint=endpoint_bc.value,
+        api_key=api_key_bc.value,
+        api_version="2024-02-15-preview"
+    )
+    
     results = []
     
     for text in texts:
         try:
-            response = client.chat.completions.create(
+            response = local_client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": "Classify the sentiment as: Positive, Negative, or Neutral. Return only the classification."},
@@ -395,55 +412,79 @@ for msg in test_messages:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Building a RAG Pipeline with Azure OpenAI
+# MAGIC ## Building a Simple RAG Pipeline with Azure OpenAI
 
 # COMMAND ----------
 
-from langchain_openai import AzureOpenAIEmbeddings, AzureChatOpenAI
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain.chains import RetrievalQA
+# Simple RAG implementation using pure OpenAI (no langchain dependency)
 
-# Initialize embeddings
-embeddings = AzureOpenAIEmbeddings(
-    azure_endpoint=endpoint,
-    api_key=api_key,
-    api_version="2024-02-15-preview",
-    deployment="text-embedding-ada-002"
-)
-
-# Sample documents
-documents = [
-    "Azure Databricks provides a unified analytics platform for big data and AI workloads.",
-    "Delta Lake is an open-source storage layer that brings ACID transactions to Apache Spark.",
-    "Unity Catalog provides centralized governance for data and AI across Databricks.",
-    "MLflow is an open-source platform for managing the machine learning lifecycle.",
-    "Databricks SQL allows you to run SQL queries directly on your data lake.",
-    "Photon is a vectorized query engine that accelerates Spark SQL and DataFrame operations."
+# Sample knowledge base documents
+knowledge_base = [
+    {"id": 1, "content": "Azure Databricks provides a unified analytics platform for big data and AI workloads. It combines the best of Databricks and Azure."},
+    {"id": 2, "content": "Delta Lake is an open-source storage layer that brings ACID transactions to Apache Spark. It provides reliability and performance."},
+    {"id": 3, "content": "Unity Catalog provides centralized governance for data and AI across Databricks workspaces. It enables fine-grained access control."},
+    {"id": 4, "content": "MLflow is an open-source platform for managing the machine learning lifecycle including experimentation, reproducibility, and deployment."},
+    {"id": 5, "content": "Databricks SQL allows you to run SQL queries directly on your data lake with high performance and low latency."},
+    {"id": 6, "content": "Photon is a vectorized query engine that accelerates Spark SQL and DataFrame operations by up to 12x."}
 ]
 
-# Create vector store
-text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-texts = text_splitter.create_documents(documents)
+def get_embedding(text):
+    """Get embedding for text using Azure OpenAI"""
+    response = client.embeddings.create(
+        model="text-embedding-ada-002",
+        input=text
+    )
+    return response.data[0].embedding
 
-vectorstore = FAISS.from_documents(texts, embeddings)
-print(f"✅ Created vector store with {len(texts)} documents")
+def cosine_similarity(vec1, vec2):
+    """Calculate cosine similarity between two vectors"""
+    import math
+    dot_product = sum(a * b for a, b in zip(vec1, vec2))
+    magnitude1 = math.sqrt(sum(a * a for a in vec1))
+    magnitude2 = math.sqrt(sum(b * b for b in vec2))
+    if magnitude1 == 0 or magnitude2 == 0:
+        return 0
+    return dot_product / (magnitude1 * magnitude2)
+
+# Create embeddings for knowledge base
+print("Creating embeddings for knowledge base...")
+for doc in knowledge_base:
+    doc["embedding"] = get_embedding(doc["content"])
+print(f"✅ Created embeddings for {len(knowledge_base)} documents")
 
 # COMMAND ----------
 
-# Create QA chain
-llm = AzureChatOpenAI(
-    azure_endpoint=endpoint,
-    api_key=api_key,
-    api_version="2024-02-15-preview",
-    deployment_name="gpt-4"
-)
+def retrieve_relevant_docs(query, top_k=3):
+    """Retrieve most relevant documents for a query"""
+    query_embedding = get_embedding(query)
+    
+    # Calculate similarities
+    similarities = []
+    for doc in knowledge_base:
+        similarity = cosine_similarity(query_embedding, doc["embedding"])
+        similarities.append((doc, similarity))
+    
+    # Sort by similarity and return top_k
+    similarities.sort(key=lambda x: x[1], reverse=True)
+    return [doc for doc, _ in similarities[:top_k]]
 
-qa_chain = RetrievalQA.from_chain_type(
-    llm=llm,
-    chain_type="stuff",
-    retriever=vectorstore.as_retriever(search_kwargs={"k": 3})
-)
+def rag_query(question):
+    """Answer question using RAG"""
+    # Retrieve relevant documents
+    relevant_docs = retrieve_relevant_docs(question, top_k=3)
+    context = "\n\n".join([doc["content"] for doc in relevant_docs])
+    
+    # Generate answer using context
+    response = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[
+            {"role": "system", "content": f"Answer the question based on the following context. If the answer is not in the context, say so.\n\nContext:\n{context}"},
+            {"role": "user", "content": question}
+        ],
+        max_tokens=200
+    )
+    
+    return response.choices[0].message.content
 
 # Test RAG
 questions = [
@@ -453,9 +494,9 @@ questions = [
 ]
 
 for question in questions:
-    answer = qa_chain.invoke(question)
+    answer = rag_query(question)
     print(f"Q: {question}")
-    print(f"A: {answer['result']}\n")
+    print(f"A: {answer}\n")
 
 # COMMAND ----------
 
@@ -467,4 +508,4 @@ for question in questions:
 # MAGIC ✅ Built batch processing pipeline  
 # MAGIC ✅ Integrated with Spark DataFrames using UDFs  
 # MAGIC ✅ Implemented JSON mode for structured output  
-# MAGIC ✅ Built RAG pipeline with LangChain and FAISS
+# MAGIC ✅ Built RAG pipeline with Azure OpenAI embeddings

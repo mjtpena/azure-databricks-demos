@@ -108,11 +108,15 @@ test-*.json
 run-body.json
 create-*.json
 cred-*.txt
+notebook-runs.json
+results.json
+run-ids.txt
+run-demos*.ps1
 
 # Build outputs
 dist/
 build/
-*.zip (except important ones - use specific exclusions)
+*.zip
 
 # Large files
 *.log
