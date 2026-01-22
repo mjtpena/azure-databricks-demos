@@ -1,0 +1,9 @@
+{
+  "credentialDetails": {
+    "credentialType": "Key",
+    "credentials": "{\"credentialData\":[{\"name\":\"key\",\"value\":\"YOUR_DATABRICKS_TOKEN_HERE\"}]}",
+    "encryptedConnection": "Encrypted",
+    "encryptionAlgorithm": "None",
+    "privacyLevel": "Organizational"
+  }
+}
